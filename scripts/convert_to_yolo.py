@@ -10,14 +10,14 @@ import shutil
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
-DATASET_DIR = PROJECT_DIR / "dataset" / "original" / "DeepPCB" / "PCBData"
+DATASET_DIR = (
+    PROJECT_DIR / "dataset" / "original" / "DeepPCB" / "PCBData"
+)
 
 OUTPUT_DIR = PROJECT_DIR / "dataset" / "processed"
 
-# Reproducible random split
-random.seed(42)
+RANDOM_SEED = 42
 
-# Class names in YOLO order (IDs 0-5)
 CLASS_NAMES = [
     "open",
     "short",
@@ -28,60 +28,69 @@ CLASS_NAMES = [
 ]
 
 # ==========================================
-# 2. FIND IMAGE-ANNOTATION PAIRS
+# 2. READ OFFICIAL FILE LISTS
 # ==========================================
 
-print("Searching for image-annotation pairs...")
+def read_split(filename):
 
-pairs = []
+    filepath = DATASET_DIR / filename
 
-for annotation_path in DATASET_DIR.rglob("*.txt"):
+    if not filepath.exists():
+        raise FileNotFoundError(filepath)
 
-    if not annotation_path.parent.name.endswith("_not"):
-        continue
+    pairs = []
 
-    group_folder = annotation_path.parent.parent
+    for line in filepath.read_text().splitlines():
 
-    image_folder_name = group_folder.name.replace("group", "")
+        if not line.strip():
+            continue
 
-    image_folder = group_folder / image_folder_name
+        image_rel, label_rel = line.split()
 
-    image_path = image_folder / f"{annotation_path.stem}_test.jpg"
+        group = Path(image_rel).parts[0]
 
-    if image_path.exists():
+        image_stem = Path(image_rel).stem
+
+        image_path = (
+            DATASET_DIR / group /
+            Path(image_rel).parts[1] /
+            f"{image_stem}_test.jpg"
+        )
+
+        annotation_path = DATASET_DIR / Path(label_rel)
+
+        if not image_path.exists():
+            raise FileNotFoundError(image_path)
+
+        if not annotation_path.exists():
+            raise FileNotFoundError(annotation_path)
+
         pairs.append((image_path, annotation_path))
 
-print(f"Found {len(pairs)} valid image-annotation pairs.")
+    return pairs
 
-if not pairs:
-    raise RuntimeError(
-        "No image-annotation pairs found. Check DATASET_DIR."
-    )
+
+print("Reading official DeepPCB splits...")
+
+trainval_pairs = read_split("trainval.txt")
+test_pairs = read_split("test.txt")
+
+print("Trainval:", len(trainval_pairs))
+print("Test:", len(test_pairs))
+
+if len(trainval_pairs) != 1000 or len(test_pairs) != 500:
+    raise ValueError("Unexpected official dataset split size.")
 
 # ==========================================
-# 3. SPLIT DATASET
+# 3. CREATE TRAIN / VALIDATION SPLIT
 # ==========================================
 
-# Shuffle the pairs reproducibly
-random.shuffle(pairs)
+random.seed(RANDOM_SEED)
 
-# Assumes the official dataset contains
-# 1,000 training pairs and 500 test pairs.
-if len(pairs) != 1500:
-    raise ValueError(
-        f"Expected 1500 pairs, but found {len(pairs)}. "
-        "Check the dataset before splitting."
-    )
+random.shuffle(trainval_pairs)
 
-official_train = pairs[:1000]
-official_test = pairs[1000:]
-
-# Split official training data into train and validation
-random.shuffle(official_train)
-
-train_pairs = official_train[:800]
-val_pairs = official_train[800:]
-test_pairs = official_test
+train_pairs = trainval_pairs[:800]
+val_pairs = trainval_pairs[800:]
 
 splits = {
     "train": train_pairs,
@@ -89,88 +98,84 @@ splits = {
     "test": test_pairs
 }
 
-print("\nDataset split:")
-for split_name, split_pairs in splits.items():
-    print(f"{split_name}: {len(split_pairs)} images")
+print("\nFinal dataset split:")
+
+for name, pairs in splits.items():
+    print(f"{name}: {len(pairs)} images")
 
 # ==========================================
-# 4. CREATE OUTPUT FOLDERS
+# 4. CREATE OUTPUT DIRECTORIES
 # ==========================================
 
 if OUTPUT_DIR.exists():
     shutil.rmtree(OUTPUT_DIR)
 
-for split_name in splits:
+for split in splits:
 
-    (OUTPUT_DIR / "images" / split_name).mkdir(
+    (OUTPUT_DIR / "images" / split).mkdir(
         parents=True, exist_ok=True
     )
 
-    (OUTPUT_DIR / "labels" / split_name).mkdir(
+    (OUTPUT_DIR / "labels" / split).mkdir(
         parents=True, exist_ok=True
     )
 
 # ==========================================
-# 5. CONVERT ANNOTATIONS TO YOLO FORMAT
+# 5. CONVERT ANNOTATIONS
 # ==========================================
+
+total_boxes = 0
+class_counts = [0] * len(CLASS_NAMES)
 
 print("\nConverting annotations...")
 
-total_boxes = 0
+for split_name, pairs in splits.items():
 
-for split_name, split_pairs in splits.items():
+    for image_path, annotation_path in pairs:
 
-    for image_path, annotation_path in split_pairs:
-
-        # Read PCB image
         image = cv2.imread(str(image_path))
 
         if image is None:
-            raise RuntimeError(f"Cannot read image: {image_path}")
+            raise RuntimeError(f"Cannot read {image_path}")
 
         image_height, image_width = image.shape[:2]
 
         yolo_labels = []
 
-        # Read original DeepPCB annotation
         with open(annotation_path, "r") as file:
 
             for line_number, line in enumerate(file, start=1):
 
-                line = line.strip()
-
-                if not line:
+                if not line.strip():
                     continue
 
                 values = [int(v) for v in line.split()]
 
                 if len(values) != 5:
                     raise ValueError(
-                        f"Invalid annotation in {annotation_path}, "
-                        f"line {line_number}: {line}"
+                        f"Invalid annotation: {annotation_path}, "
+                        f"line {line_number}"
                     )
 
                 x1, y1, x2, y2, class_id = values
 
-                # Convert DeepPCB IDs 1-6 to YOLO IDs 0-5
                 if class_id not in range(1, 7):
                     raise ValueError(
-                        f"Invalid class ID {class_id} in {annotation_path}"
+                        f"Invalid class ID: {class_id}"
                     )
 
-                yolo_class = class_id - 1
-
-                # Check bounding box coordinates
                 if not (
                     0 <= x1 < x2 <= image_width
                     and 0 <= y1 < y2 <= image_height
                 ):
                     raise ValueError(
-                        f"Invalid bounding box in {annotation_path}: "
-                        f"{x1} {y1} {x2} {y2}"
+                        f"Invalid bounding box: {annotation_path}"
                     )
 
-                # Convert to YOLO normalized coordinates
+                # Convert class IDs from 1-6 to 0-5
+                yolo_class = class_id - 1
+
+                # Convert bounding box coordinates
                 x_center = ((x1 + x2) / 2) / image_width
                 y_center = ((y1 + y2) / 2) / image_height
 
@@ -186,6 +191,7 @@ for split_name, split_pairs in splits.items():
                 )
 
                 total_boxes += 1
+                class_counts[yolo_class] += 1
 
         # Save image
         output_image = (
@@ -194,19 +200,20 @@ for split_name, split_pairs in splits.items():
 
         shutil.copy2(image_path, output_image)
 
-        # Save YOLO annotation
+        # Save label
         output_label = (
             OUTPUT_DIR / "labels" / split_name /
             f"{image_path.stem}.txt"
         )
 
         output_label.write_text(
-            "\n".join(yolo_labels) + ("\n" if yolo_labels else ""),
+            "\n".join(yolo_labels) +
+            ("\n" if yolo_labels else ""),
             encoding="utf-8"
         )
 
 # ==========================================
-# 6. GENERATE DATASET YAML
+# 6. CREATE YOLO YAML CONFIGURATION
 # ==========================================
 
 yaml_content = f"""path: {OUTPUT_DIR.resolve().as_posix()}
@@ -217,26 +224,31 @@ test: images/test
 names:
 """
 
-for class_id, class_name in enumerate(CLASS_NAMES):
-    yaml_content += f"  {class_id}: {class_name}\n"
+for class_id, name in enumerate(CLASS_NAMES):
+    yaml_content += f"  {class_id}: {name}\n"
 
-yaml_path = OUTPUT_DIR / "data.yaml"
-
-yaml_path.write_text(yaml_content, encoding="utf-8")
+(OUTPUT_DIR / "data.yaml").write_text(
+    yaml_content,
+    encoding="utf-8"
+)
 
 # ==========================================
-# 7. SUMMARY
+# 7. PRINT SUMMARY
 # ==========================================
 
-print("\n================================")
-print("YOLO CONVERSION COMPLETED")
-print("================================")
+print("\n========== CONVERSION COMPLETE ==========")
 
-print(f"Total image pairs: {len(pairs)}")
-print(f"Training images: {len(train_pairs)}")
-print(f"Validation images: {len(val_pairs)}")
-print(f"Testing images: {len(test_pairs)}")
-print(f"Total bounding boxes: {total_boxes}")
+print("Training images:", len(train_pairs))
+print("Validation images:", len(val_pairs))
+print("Testing images:", len(test_pairs))
 
-print(f"\nOutput directory: {OUTPUT_DIR}")
-print(f"Dataset configuration: {yaml_path}")
+print("Total images:", sum(len(p) for p in splits.values()))
+print("Total bounding boxes:", total_boxes)
+
+print("\nDefect class distribution:")
+
+for class_id, name in enumerate(CLASS_NAMES):
+    print(f"{name}: {class_counts[class_id]}")
+
+print("\nOutput:", OUTPUT_DIR)
+print("YOLO configuration:", OUTPUT_DIR / "data.yaml")
